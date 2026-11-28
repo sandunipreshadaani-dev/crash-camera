@@ -1,0 +1,495 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Crash Camera Auto Analyzer</title>
+
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+
+<style>
+body{
+  font-family:Arial;
+  background:#10131b;
+  color:white;
+  padding:14px;
+  max-width:650px;
+  margin:auto;
+}
+button,input{
+  padding:12px;
+  margin:4px;
+  border-radius:9px;
+  border:0;
+  font-size:16px;
+}
+button{
+  background:#63d6a5;
+  color:#111;
+  font-weight:bold;
+}
+.secondary{background:#354056;color:white}
+.stop{background:#e66b78;color:white}
+video{
+  width:100%;
+  background:#000;
+  border-radius:12px;
+  margin-top:10px;
+}
+.box{
+  background:#1a2030;
+  padding:14px;
+  border-radius:12px;
+  margin:12px 0;
+}
+.big{
+  font-size:28px;
+  color:#63d6a5;
+  font-weight:bold;
+}
+.grid{
+  display:grid;
+  grid-template-columns:1fr 1fr;
+  gap:10px;
+}
+.tile{
+  background:#111722;
+  padding:12px;
+  border-radius:10px;
+}
+.tile small{
+  color:#b8c1d1;
+  display:block;
+  margin-bottom:6px;
+}
+.muted{
+  color:#b8c1d1;
+  font-size:14px;
+  line-height:1.5;
+}
+li{
+  padding:5px;
+  border-bottom:1px solid #30394c;
+}
+.notice{
+  background:#3a2d19;
+  color:#ffdfa0;
+  padding:12px;
+  border-radius:10px;
+  font-size:13px;
+  line-height:1.5;
+}
+</style>
+</head>
+
+<body>
+
+<h2>Crash Camera Auto Analyzer</h2>
+<p class="muted">
+Camera auto-read • Automatic round detection • 10-round analysis
+</p>
+
+<div class="box">
+<h3>Camera</h3>
+
+<button id="camBtn" onclick="startCamera()">Camera ON</button>
+<button class="secondary" onclick="stopCamera()">Camera OFF</button>
+
+<video id="video" autoplay playsinline muted></video>
+
+<button id="autoBtn" onclick="toggleAuto()" disabled>
+Start auto-reading
+</button>
+
+<button class="secondary" onclick="scanOnce()">Scan once</button>
+
+<p id="status" class="muted">Camera off</p>
+
+<p>Detected multiplier:</p>
+<div class="big" id="detected">--</div>
+
+<p>Current round peak:</p>
+<div class="big" id="peak">--</div>
+</div>
+
+<div class="box">
+<h3>10-Round Analysis</h3>
+
+<div class="grid">
+
+<div class="tile">
+<small>Total rounds</small>
+<span class="big" id="count">0</span>
+</div>
+
+<div class="tile">
+<small>Current batch</small>
+<span class="big" id="batchCount">0/10</span>
+</div>
+
+<div class="tile">
+<small>Batch average</small>
+<span id="batchAvg">--</span>
+</div>
+
+<div class="tile">
+<small>Batch low/high</small>
+<span id="batchRange">--</span>
+</div>
+
+<div class="tile">
+<small>All-time average</small>
+<span id="allAvg">--</span>
+</div>
+
+<div class="tile">
+<small>Below 2x</small>
+<span id="below2">--</span>
+</div>
+
+</div>
+
+<p id="batchMessage" class="muted">
+Rounds 10 collect karama analysis pennanawa.
+</p>
+</div>
+
+<div class="box">
+<h3>Manual Correction</h3>
+
+<p class="muted">
+OCR result eka miss unoth multiplier eka manually add karanna.
+</p>
+
+<input id="manual" type="number" step="0.01" placeholder="2.35">
+
+<button onclick="addManual()">Add round</button>
+<button class="secondary" onclick="undoLast()">Undo</button>
+<button class="secondary" onclick="exportCSV()">Export CSV</button>
+<button class="stop" onclick="clearAll()">Clear all</button>
+</div>
+
+<div class="box">
+<h3>Round History</h3>
+<ol id="history"></ol>
+</div>
+
+<div class="notice">
+OCR eka waradi multiplier ekak read karanna puluwan.
+History eka check karanna. Me app eka past rounds analyze
+karanawa witharai. Next crash eka sure predict karanna ba.
+</div>
+
+<script>
+let stream=null;
+let worker=null;
+let auto=false;
+let timer=null;
+let busy=false;
+
+let detected=null;
+let peak=0;
+let sawActive=false;
+let resetCount=0;
+
+let rounds=JSON.parse(
+  localStorage.getItem("crashAutoRounds")||"[]"
+);
+
+const $=id=>document.getElementById(id);
+
+async function startCamera(){
+ try{
+  stream=await navigator.mediaDevices.getUserMedia({
+   video:{facingMode:{ideal:"environment"}},
+   audio:false
+  });
+
+  $("video").srcObject=stream;
+  $("camBtn").disabled=true;
+  $("autoBtn").disabled=false;
+  $("status").textContent="Camera ready";
+
+ }catch(e){
+  $("status").textContent="Camera error: "+e.message;
+ }
+}
+
+function stopCamera(){
+ stopAuto();
+
+ if(stream){
+  stream.getTracks().forEach(t=>t.stop());
+ }
+
+ stream=null;
+ $("video").srcObject=null;
+ $("camBtn").disabled=false;
+ $("autoBtn").disabled=true;
+ $("status").textContent="Camera off";
+}
+
+async function getWorker(){
+ if(!worker){
+  worker=await Tesseract.createWorker("eng");
+ }
+
+ await worker.setParameters({
+  tessedit_char_whitelist:"0123456789.xX×"
+ });
+
+ return worker;
+}
+
+async function readScreen(){
+ const v=$("video");
+
+ if(!stream||!v.videoWidth)return null;
+
+ const c=document.createElement("canvas");
+ c.width=v.videoWidth;
+ c.height=v.videoHeight;
+
+ c.getContext("2d").drawImage(v,0,0);
+
+ const result=await (await getWorker()).recognize(c);
+
+ const text=(result.data.text||"").replace(/,/g,".");
+
+ const matches=[
+  ...text.matchAll(/(\d{1,4}(?:\.\d{1,2})?)\s*[xX×]/g)
+ ];
+
+ if(!matches.length){
+  return {text:text,value:null};
+ }
+
+ const values=matches
+  .map(m=>Number(m[1]))
+  .filter(n=>n>=1&&n<=10000);
+
+ if(!values.length){
+  return {text:text,value:null};
+ }
+
+ return {
+  text:text,
+  value:Math.max(...values)
+ };
+}
+
+function toggleAuto(){
+ if(auto){
+  stopAuto();
+ }else{
+  startAuto();
+ }
+}
+
+function startAuto(){
+ if(!stream){
+  alert("Camera ON karanna");
+  return;
+ }
+
+ auto=true;
+ $("autoBtn").textContent="Stop auto-reading";
+ $("status").textContent="Auto-reading started";
+
+ timer=setInterval(scanOnce,1800);
+ scanOnce();
+}
+
+function stopAuto(){
+ auto=false;
+
+ if(timer){
+  clearInterval(timer);
+ }
+
+ timer=null;
+ $("autoBtn").textContent="Start auto-reading";
+}
+
+async function scanOnce(){
+ if(busy||!stream)return;
+
+ busy=true;
+
+ try{
+  const r=await readScreen();
+
+  if(r&&r.value!==null){
+   detected=r.value;
+
+   $("detected").textContent=
+    detected.toFixed(2)+"x";
+
+   $("status").textContent=
+    "Read "+detected.toFixed(2)+"x";
+
+   processMultiplier(detected);
+
+  }else{
+   $("status").textContent=
+    "Multiplier not found. Camera eka steady karanna.";
+  }
+
+ }catch(e){
+  $("status").textContent="OCR error: "+e.message;
+ }
+
+ busy=false;
+}
+
+function processMultiplier(n){
+
+ // 1.00x wage reset value ekak detect karanawa
+ if(n<=1.15){
+
+  if(sawActive&&peak>=1.2){
+   resetCount++;
+
+   // Reset readings 2k confirm unama round save karanawa
+   if(resetCount>=2){
+    saveRound(peak,"auto");
+
+    peak=0;
+    sawActive=false;
+    resetCount=0;
+
+    $("peak").textContent="--";
+   }
+  }
+
+  return;
+ }
+
+ resetCount=0;
+ sawActive=true;
+
+ if(n>peak){
+  peak=n;
+ }
+
+ $("peak").textContent=peak.toFixed(2)+"x";
+}
+
+function saveRound(n,source){
+ if(!(n>=1&&n<=10000))return;
+
+ rounds.push({
+  n:Number(n.toFixed(2)),
+  time:new Date().toLocaleTimeString(),
+  source:source
+ });
+
+ localStorage.setItem(
+  "crashAutoRounds",
+  JSON.stringify(rounds)
+ );
+
+ render();
+
+ $("status").textContent=
+  "Round saved: "+n.toFixed(2)+"x";
+}
+
+function addManual(){
+ const n=Number($("manual").value);
+
+ if(n>=1&&n<=10000){
+  saveRound(n,"manual");
+  $("manual").value="";
+ }else{
+  alert("Valid multiplier ekak danna");
+ }
+}
+
+function undoLast(){
+ if(rounds.length){
+  rounds.pop();
+
+  localStorage.setItem(
+   "crashAutoRounds",
+   JSON.stringify(rounds)
+  );
+
+  render();
+ }
+}
+
+function clearAll(){
+ if(confirm("All rounds clear karannada?")){
+  rounds=[];
+  peak=0;
+  sawActive=false;
+  resetCount=0;
+
+  localStorage.removeItem("crashAutoRounds");
+
+  render();
+ }
+}
+
+function render(){
+
+ const a=rounds.map(r=>r.n);
+ const count=a.length;
+
+ const batch=a.slice(
+  Math.floor(count/10)*10
+ );
+
+ $("count").textContent=count;
+
+ $("batchCount").textContent=
+  (count%10)+"/10";
+
+ if(batch.length){
+
+  const avg=batch.reduce((s,n)=>s+n,0)/batch.length;
+
+  $("batchAvg").textContent=
+   avg.toFixed(2)+"x";
+
+  $("batchRange").textContent=
+   Math.min(...batch).toFixed(2)+"x / "+
+   Math.max(...batch).toFixed(2)+"x";
+
+ }else{
+  $("batchAvg").textContent="--";
+  $("batchRange").textContent="--";
+ }
+
+ $("allAvg").textContent=count
+  ? (a.reduce((s,n)=>s+n,0)/count).toFixed(2)+"x"
+  : "--";
+
+ const below=a.filter(n=>n<2).length;
+
+ $("below2").textContent=count
+  ? below+" ("+Math.round(below/count*100)+"%)"
+  : "--";
+
+ if(count>0&&count%10===0){
+  $("batchMessage").textContent=
+   "10 rounds complete! Next batch started.";
+ }else{
+  $("batchMessage").textContent=
+   "Next batch: "+(count%10+1)+"/10 rounds";
+ }
+
+ $("history").innerHTML=
+  rounds.slice().reverse().map((r,i)=>
+   "<li>"+(count-i)+". "+r.n+"x — "+r.time+
+   " ("+r.source+")</li>"
+  ).join("");
+}
+
+render();
+</script>
+
+</body>
+</html>
